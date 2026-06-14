@@ -1,0 +1,10 @@
+title       = "gateio"
+baseURL     = "https://gateio-cli.tamnd.com/"
+description = "A command line for gateio."
+contentDir  = "content"
+outputDir   = "public"
+theme       = "tago-doks"
+syntaxHighlight = "true"
+
+[params]
+github = "https://github.com/tamnd/gateio-cli"
