@@ -2,29 +2,22 @@ package gateio
 
 import (
 	"context"
-	"net/url"
-	"strings"
 
 	"github.com/tamnd/any-cli/kit"
-	"github.com/tamnd/any-cli/kit/errs"
 )
 
-// domain.go exposes gateio as a kit Domain: a driver that a multi-domain
-// host (ant) enables with a single blank import,
+// domain.go exposes Gate.io as a kit Domain: a driver that a multi-domain host
+// (ant) enables with a single blank import,
 //
 //	import _ "github.com/tamnd/gateio-cli/gateio"
 //
 // exactly as a database/sql program enables a driver with `import _
 // "github.com/lib/pq"`. The init below registers it; the host then dereferences
-// gateio:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone gateio binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
+// gateio:// URIs by routing to the operations Register installs. The same Domain
+// also builds the standalone gateio binary (see cli.NewApp).
 func init() { kit.Register(Domain{}) }
 
-// Domain is the gateio driver. It carries no state; the per-run client is
+// Domain is the Gate.io driver. It carries no state; the per-run client is
 // built by the factory Register hands kit.
 type Domain struct{}
 
@@ -36,42 +29,42 @@ func (Domain) Info() kit.DomainInfo {
 		Hosts:  []string{Host},
 		Identity: kit.Identity{
 			Binary: "gateio",
-			Short:  "A command line for gateio.",
-			Long: `A command line for gateio.
+			Short:  "Gate.io public market data from the command line",
+			Long: `Gate.io public market data from the command line.
 
-gateio reads public gateio data over plain HTTPS, shapes it into
-clean records, and prints output that pipes into the rest of your tools. No API
-key, nothing to run alongside it.`,
+gateio reads live spot prices, candlesticks, order book depth, and currency
+pair listings from the Gate.io public API over plain HTTPS. No API key, no
+authentication, nothing to run alongside it.`,
 			Site: Host,
 			Repo: "https://github.com/tamnd/gateio-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and every Gate.io operation onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `gateio page` and
-	// `ant get gateio://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	kit.Handle(app, kit.OpMeta{Name: "ticker", Group: "market", Single: true,
+		Summary: "Current price and 24h stats for a currency pair",
+		Args:    []kit.Arg{{Name: "pair", Help: "currency pair (e.g. BTC_USDT)"}}}, getTicker)
 
-	// List op: members of a page, the home of `gateio links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// gateio://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	kit.Handle(app, kit.OpMeta{Name: "candles", Group: "market", List: true,
+		Summary: "Candlestick (OHLCV) history for a currency pair",
+		Args:    []kit.Arg{{Name: "pair", Help: "currency pair (e.g. BTC_USDT)"}}}, getCandles)
+
+	kit.Handle(app, kit.OpMeta{Name: "orderbook", Group: "market", List: true,
+		Summary: "Order book depth (bids and asks) for a currency pair",
+		Args:    []kit.Arg{{Name: "pair", Help: "currency pair (e.g. BTC_USDT)"}}}, getOrderbook)
+
+	kit.Handle(app, kit.OpMeta{Name: "pairs", Group: "market", List: true,
+		Summary: "List available spot currency pairs"},
+		getPairs)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds the Gate.io client from the host-resolved config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
-	c := NewClient()
+	c := DefaultConfig()
 	if cfg.UserAgent != "" {
 		c.UserAgent = cfg.UserAgent
 	}
@@ -82,92 +75,98 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 		c.Retries = cfg.Retries
 	}
 	if cfg.Timeout > 0 {
-		c.HTTP.Timeout = cfg.Timeout
+		c.Timeout = cfg.Timeout
 	}
-	return c, nil
+	return newClientFromConfig(c), nil
 }
 
-// --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
+// --- input structs ---
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type tickerIn struct {
+	Pair   string  `kit:"arg" help:"currency pair (e.g. BTC_USDT)"`
 	Client *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Limit  int     `kit:"flag,inherit" help:"max results"`
+type candlesIn struct {
+	Pair     string  `kit:"arg" help:"currency pair (e.g. BTC_USDT)"`
+	Interval string  `kit:"flag" help:"candle interval (10s/1m/5m/15m/30m/1h/4h/8h/1d/7d/30d)" default:"1d"`
+	Limit    int     `kit:"flag,inherit" help:"max candles to return"`
+	Client   *Client `kit:"inject"`
+}
+
+type orderbookIn struct {
+	Pair   string  `kit:"arg" help:"currency pair (e.g. BTC_USDT)"`
+	Depth  int     `kit:"flag" help:"max entries per side" default:"10"`
+	Client *Client `kit:"inject"`
+}
+
+type pairsIn struct {
+	Quote  string  `kit:"flag" help:"filter by quote currency (e.g. USDT)"`
+	Limit  int     `kit:"flag,inherit" help:"max pairs to return"`
 	Client *Client `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
+func getTicker(ctx context.Context, in tickerIn, emit func(*Ticker) error) error {
+	t, err := in.Client.Ticker(ctx, in.Pair)
 	if err != nil {
-		return mapErr(err)
+		return err
 	}
-	return emit(p)
+	return emit(t)
 }
 
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
-	if err != nil {
-		return mapErr(err)
+func getCandles(ctx context.Context, in candlesIn, emit func(*Candle) error) error {
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 30
 	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	interval := in.Interval
+	if interval == "" {
+		interval = "1d"
+	}
+	candles, err := in.Client.Candles(ctx, in.Pair, interval, limit)
+	if err != nil {
+		return err
+	}
+	for _, c := range candles {
+		if err := emit(c); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// --- Resolver: the URI-native string functions, pure and network-free ---
-
-// Classify turns any accepted input — a bare path or a full gateio.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
-func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized gateio reference: %q", input)
+func getOrderbook(ctx context.Context, in orderbookIn, emit func(*Order) error) error {
+	depth := in.Depth
+	if depth <= 0 {
+		depth = 10
 	}
-	return "page", id, nil
+	orders, err := in.Client.Orderbook(ctx, in.Pair, depth)
+	if err != nil {
+		return err
+	}
+	for _, o := range orders {
+		if err := emit(o); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// Locate is the inverse: the live https URL for a (type, id).
-func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
-		return "", errs.Usage("gateio has no resource type %q", uriType)
+func getPairs(ctx context.Context, in pairsIn, emit func(*Pair) error) error {
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 20
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
-}
-
-// --- helpers ---
-
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
+	pairs, err := in.Client.Pairs(ctx, in.Quote, limit)
+	if err != nil {
+		return err
 	}
-	return strings.Trim(input, "/")
-}
-
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
-func mapErr(err error) error {
-	return err
+	for _, p := range pairs {
+		if err := emit(p); err != nil {
+			return err
+		}
+	}
+	return nil
 }
